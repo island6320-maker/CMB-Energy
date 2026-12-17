@@ -1,116 +1,93 @@
-name: Test sikker MySkoda forbindelse
+name: Opdater krypterede Enyaq-data og CMB Energy
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '17 */3 * * *'
 
 permissions:
   contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: cmb-pages
+  cancel-in-progress: false
 
 jobs:
-  secure-test:
+  publish:
     runs-on: ubuntu-latest
-
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Hent appens filer
+        uses: actions/checkout@v4
+
       - name: Installer kryptering
         run: python3 -m pip install cryptography
 
-      - name: Hent og krypter bildata
+      - name: Hent og krypter ladeoplysninger
         env:
           SKODA_API_KEY: ${{ secrets.SKODA_API_KEY }}
           SKODA_VIN: ${{ secrets.SKODA_VIN }}
           CMB_DATA_PASSPHRASE: ${{ secrets.CMB_DATA_PASSPHRASE }}
         run: |
           python3 - <<'PY'
-          import os
-          import json
-          import base64
-          import secrets
-          import hashlib
-          import urllib.request
+          import os, json, base64, secrets, hashlib, urllib.request
           from datetime import datetime, timezone
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-          api_key = os.environ.get("SKODA_API_KEY", "")
-          vin = os.environ.get("SKODA_VIN", "")
-          password = os.environ.get("CMB_DATA_PASSPHRASE", "")
-
+          api_key = os.environ.get('SKODA_API_KEY', '')
+          vin = os.environ.get('SKODA_VIN', '')
+          password = os.environ.get('CMB_DATA_PASSPHRASE', '')
           if not api_key or len(vin) != 17 or len(password) < 20:
-              raise SystemExit("Kontroller GitHub Secrets.")
-
-          url = (
-              "https://public.api.connect.skoda-auto.cz"
-              "/api/v1/vehicles/" + vin
-          )
-
-          request = urllib.request.Request(
-              url,
-              headers={"X-API-Key": api_key}
-          )
-
+              raise SystemExit('Kontroller GitHub Secrets.')
+          url = 'https://public.api.connect.skoda-auto.cz/api/v1/vehicles/' + vin + '?include=charging'
+          request = urllib.request.Request(url, headers={'X-API-Key': api_key})
           with urllib.request.urlopen(request, timeout=30) as response:
-              if response.status != 200:
-                  raise SystemExit("API-fejl.")
-              data = json.loads(response.read())
-
-          vehicle = data.get("vehicle")
-          if not isinstance(vehicle, dict):
-              raise SystemExit("Ingen bildata modtaget.")
-
-          # Kun ladeoplysninger. Ingen VIN, position eller nummerplade.
+              data = json.load(response)
+          vehicle = data.get('vehicle')
+          if not isinstance(vehicle, dict) or not isinstance(vehicle.get('charging'), dict):
+              raise SystemExit('Ingen ladeoplysninger modtaget. Eksisterende side bevares.')
           payload = {
-              "version": 1,
-              "updated": datetime.now(timezone.utc).isoformat(),
-              "charging": vehicle.get("charging")
+              'version': 1,
+              'updated': datetime.now(timezone.utc).isoformat(),
+              'charging': vehicle['charging']
           }
-
-          plaintext = json.dumps(
-              payload, separators=(",", ":")
-          ).encode("utf-8")
-
+          plaintext = json.dumps(payload, separators=(',', ':')).encode('utf-8')
           salt = secrets.token_bytes(16)
           nonce = secrets.token_bytes(12)
-
-          key = hashlib.pbkdf2_hmac(
-              "sha256",
-              password.encode("utf-8"),
-              salt,
-              600000,
-              dklen=32
-          )
-
-          encrypted = AESGCM(key).encrypt(
-              nonce, plaintext, None
-          )
-
-          # Kontroller at filen kan dekrypteres.
-          check = AESGCM(key).decrypt(nonce, encrypted, None)
-
-          if check != plaintext:
-              raise SystemExit("Krypteringstest fejlede.")
-
-          encode = lambda b: base64.b64encode(b).decode("ascii")
-
+          key = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, 600000, dklen=32)
+          encrypted = AESGCM(key).encrypt(nonce, plaintext, None)
+          encode = lambda b: base64.b64encode(b).decode('ascii')
           output = {
-              "version": 1,
-              "algorithm": "AES-256-GCM",
-              "kdf": "PBKDF2-SHA256",
-              "iterations": 600000,
-              "salt": encode(salt),
-              "nonce": encode(nonce),
-              "ciphertext": encode(encrypted)
+              'version': 1, 'algorithm': 'AES-256-GCM',
+              'kdf': 'PBKDF2-SHA256', 'iterations': 600000,
+              'salt': encode(salt), 'nonce': encode(nonce),
+              'ciphertext': encode(encrypted)
           }
-
-          with open("enyaq-encrypted.json", "w") as f:
+          os.makedirs('site', exist_ok=True)
+          with open('site/enyaq-encrypted.json', 'w', encoding='utf-8') as f:
               json.dump(output, f)
-
-          print("SUCCESS: Bildata hentet og krypteret.")
-          print("SUCCESS: Krypteret fil oprettet.")
-          print("Ingen ukrypterede bildata skrevet til loggen.")
+          print('Krypteret ladefil klar til Pages. Ingen adgangskoder eller rå bildata logget.')
           PY
 
-      - name: Gem krypteret testfil
-        uses: actions/upload-artifact@v4
+      - name: Kopier CMB Energy til Pages
+        run: |
+          test -s index.html
+          cp index.html site/index.html
+          if test -f cmb-enyaq-7-1.js; then cp cmb-enyaq-7-1.js site/; fi
+          touch site/.nojekyll
+
+      - name: Konfigurer Pages
+        uses: actions/configure-pages@v5
+
+      - name: Klargor Pages-udgivelse
+        uses: actions/upload-pages-artifact@v3
         with:
-          name: enyaq-encrypted-test
-          path: enyaq-encrypted.json
-          retention-days: 1
+          path: site
+
+      - name: Udgiv CMB Energy
+        id: deployment
+        uses: actions/deploy-pages@v4
