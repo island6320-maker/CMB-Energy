@@ -11,23 +11,30 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Hent filer fra GitHub
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Fetch and encrypt Zaptec sessions
+      - name: Installer kryptering
+        run: python -m pip install cryptography
+
+      - name: Hent og krypter Zaptec-opladninger
         env:
           ZAPTEC_USERNAME: ${{ secrets.ZAPTEC_USERNAME }}
           ZAPTEC_PASSWORD: ${{ secrets.ZAPTEC_PASSWORD }}
           CMB_DATA_PASSPHRASE: ${{ secrets.CMB_DATA_PASSPHRASE }}
         run: python scripts/zaptec_fetch.py
 
-      - name: Upload encrypted test result
+      - name: Gem krypterede Zaptec-data
         uses: actions/upload-artifact@v4
         with:
           name: zaptec-encrypted-test
           path: zaptec-encrypted.json
           retention-days: 1
+          if-no-files-found: error
