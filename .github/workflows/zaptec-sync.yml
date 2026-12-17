@@ -1,0 +1,33 @@
+name: Test Zaptec encrypted sync
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */3 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch and encrypt Zaptec sessions
+        env:
+          ZAPTEC_USERNAME: ${{ secrets.ZAPTEC_USERNAME }}
+          ZAPTEC_PASSWORD: ${{ secrets.ZAPTEC_PASSWORD }}
+          CMB_DATA_PASSPHRASE: ${{ secrets.CMB_DATA_PASSPHRASE }}
+        run: python scripts/zaptec_fetch.py
+
+      - name: Upload encrypted test result
+        uses: actions/upload-artifact@v4
+        with:
+          name: zaptec-encrypted-test
+          path: zaptec-encrypted.json
+          retention-days: 1
