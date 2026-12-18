@@ -1,26 +1,33 @@
 name: Opdater Enyaq, Zaptec og CMB Energy
+
 on:
   workflow_dispatch:
   schedule:
     - cron: '17 * * * *'
+
 permissions:
   contents: read
   pages: write
   id-token: write
+
 concurrency:
   group: cmb-pages
   cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+
     steps:
       - name: Hent appens filer
         uses: actions/checkout@v4
+
       - name: Installer kryptering
         run: python3 -m pip install cryptography
+
       - name: Hent og krypter Enyaq-data
         env:
           SKODA_API_KEY: ${{ secrets.SKODA_API_KEY }}
@@ -31,26 +38,59 @@ jobs:
           import os,json,base64,secrets,hashlib,urllib.request
           from datetime import datetime,timezone
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
           api_key=os.environ.get('SKODA_API_KEY','')
           vin=os.environ.get('SKODA_VIN','')
           password=os.environ.get('CMB_DATA_PASSPHRASE','')
-          if not api_key or len(vin)!=17 or len(password)<20: raise SystemExit('Kontroller GitHub Secrets.')
+
+          if not api_key or len(vin)!=17 or len(password)<20:
+              raise SystemExit('Kontroller GitHub Secrets.')
+
           url='https://public.api.connect.skoda-auto.cz/api/v1/vehicles/'+vin+'?include=charging'
           req=urllib.request.Request(url,headers={'X-API-Key':api_key})
-          with urllib.request.urlopen(req,timeout=30) as response: data=json.load(response)
+
+          with urllib.request.urlopen(req,timeout=30) as response:
+              data=json.load(response)
+
           vehicle=data.get('vehicle')
-          if not isinstance(vehicle,dict) or not isinstance(vehicle.get('charging'),dict): raise SystemExit('Ingen Enyaq-ladeoplysninger modtaget.')
-          payload={'version':1,'updated':datetime.now(timezone.utc).isoformat(),'charging':vehicle['charging']}
+          if not isinstance(vehicle,dict) or not isinstance(vehicle.get('charging'),dict):
+              raise SystemExit('Ingen Enyaq-ladeoplysninger modtaget.')
+
+          payload={
+              'version':1,
+              'updated':datetime.now(timezone.utc).isoformat(),
+              'charging':vehicle['charging']
+          }
+
           plaintext=json.dumps(payload,separators=(',',':')).encode('utf-8')
-          salt=secrets.token_bytes(16);nonce=secrets.token_bytes(12)
-          key=hashlib.pbkdf2_hmac('sha256',password.encode('utf-8'),salt,600000,dklen=32)
+          salt=secrets.token_bytes(16)
+          nonce=secrets.token_bytes(12)
+
+          key=hashlib.pbkdf2_hmac(
+              'sha256',password.encode('utf-8'),salt,600000,dklen=32
+          )
+
           encrypted=AESGCM(key).encrypt(nonce,plaintext,None)
           encode=lambda b:base64.b64encode(b).decode('ascii')
-          output={'version':1,'algorithm':'AES-256-GCM','kdf':'PBKDF2-SHA256','iterations':600000,'salt':encode(salt),'nonce':encode(nonce),'ciphertext':encode(encrypted)}
+
+          output={
+              'version':1,
+              'algorithm':'AES-256-GCM',
+              'kdf':'PBKDF2-SHA256',
+              'iterations':600000,
+              'salt':encode(salt),
+              'nonce':encode(nonce),
+              'ciphertext':encode(encrypted)
+          }
+
           os.makedirs('site',exist_ok=True)
-          with open('site/enyaq-encrypted.json','w',encoding='utf-8') as f: json.dump(output,f)
+
+          with open('site/enyaq-encrypted.json','w',encoding='utf-8') as f:
+              json.dump(output,f)
+
           print('Krypterede Enyaq-data klar.')
           PYCODE
+
       - name: Hent og krypter Zaptec-data
         env:
           ZAPTEC_USERNAME: ${{ secrets.ZAPTEC_USERNAME }}
@@ -60,38 +100,101 @@ jobs:
           python3 scripts/zaptec_fetch.py
           test -s zaptec-encrypted.json
           cp zaptec-encrypted.json site/zaptec-encrypted.json
+
       - name: Hent DK1 spotpriser til Pages
         run: |
           python3 - <<'PYCODE'
           import json,urllib.request
           from datetime import datetime,timedelta,timezone
           from urllib.parse import urlencode
+
           now=datetime.now(timezone.utc)
           start=(now-timedelta(days=1)).date().isoformat()
           end=(now+timedelta(days=3)).date().isoformat()
-          params=urlencode({'start':start,'end':end,'filter':json.dumps({'PriceArea':'DK1'}),'limit':'0'})
+
+          params=urlencode({
+              'start':start,
+              'end':end,
+              'filter':json.dumps({'PriceArea':'DK1'}),
+              'limit':'0'
+          })
+
           url='https://api.energidataservice.dk/dataset/DayAheadPrices?'+params
-          req=urllib.request.Request(url,headers={'User-Agent':'CMB-Energy/7.9.4'})
-          with urllib.request.urlopen(req,timeout=45) as r: data=json.load(r)
-          records=[r for r in data.get('records',[]) if r.get('PriceArea')=='DK1' and isinstance(r.get('DayAheadPriceDKK'),(int,float)) and r.get('TimeUTC')]
-          if len(records)<80: raise SystemExit('For faa aktuelle DK1-kvarterspriser: '+str(len(records)))
-          with open('site/current-dk1-prices.json','w',encoding='utf-8') as f: json.dump({'updated':now.isoformat(),'records':records},f)
+          req=urllib.request.Request(
+              url,headers={'User-Agent':'CMB-Energy/7.9.4'}
+          )
+
+          with urllib.request.urlopen(req,timeout=45) as r:
+              data=json.load(r)
+
+          records=[
+              r for r in data.get('records',[])
+              if r.get('PriceArea')=='DK1'
+              and isinstance(r.get('DayAheadPriceDKK'),(int,float))
+              and r.get('TimeUTC')
+          ]
+
+          if len(records)<80:
+              raise SystemExit('For faa aktuelle DK1-kvarterspriser: '+str(len(records)))
+
+          with open('site/current-dk1-prices.json','w',encoding='utf-8') as f:
+              json.dump({'updated':now.isoformat(),'records':records},f)
+
           print('Aktuelle DK1-kvarterspriser:',len(records))
           PYCODE
+
       - name: Hent historiske DK1-priser til Pages
         run: |
           python3 - <<'PYCODE'
-          import json,urllib.request
+          import json,urllib.request,urllib.error,time
           from datetime import datetime,timezone
           from urllib.parse import urlencode
-          params=urlencode({'start':'2026-10-23','end':'2026-10-27','filter':json.dumps({'PriceArea':'DK1'}),'limit':'0'})
+
+          params=urlencode({
+              'start':'2026-10-23',
+              'end':'2026-10-27',
+              'filter':json.dumps({'PriceArea':'DK1'}),
+              'limit':'0'
+          })
+
           url='https://api.energidataservice.dk/dataset/DayAheadPrices?'+params
-          req=urllib.request.Request(url,headers={'User-Agent':'CMB-Energy/7.9.4'})
-          with urllib.request.urlopen(req,timeout=45) as r: data=json.load(r)
-          records=[r for r in data.get('records',[]) if r.get('PriceArea')=='DK1' and isinstance(r.get('DayAheadPriceDKK'),(int,float)) and r.get('TimeUTC')]
-          if len(records)<180: raise SystemExit('For faa historiske DK1-kvarterspriser: '+str(len(records)))
-          with open('site/historical-dk1-2026-10.json','w',encoding='utf-8') as f: json.dump({'updated':datetime.now(timezone.utc).isoformat(),'records':records},f)
+          req=urllib.request.Request(
+              url,headers={'User-Agent':'CMB-Energy/7.9.4'}
+          )
+
+          records=[]
+
+          for attempt in range(4):
+              try:
+                  with urllib.request.urlopen(req,timeout=45) as r:
+                      data=json.load(r)
+
+                  records=[
+                      r for r in data.get('records',[])
+                      if r.get('PriceArea')=='DK1'
+                      and isinstance(r.get('DayAheadPriceDKK'),(int,float))
+                      and r.get('TimeUTC')
+                  ]
+                  break
+
+              except urllib.error.HTTPError as e:
+                  if e.code!=429:
+                      raise
+                  print('HTTP 429: Venter før nyt forsøg.',flush=True)
+                  if attempt<3:
+                      time.sleep(30*(attempt+1))
+
+          if len(records)>=180:
+              with open('site/historical-dk1-2026-10.json','w',encoding='utf-8') as f:
+                  json.dump({
+                      'updated':datetime.now(timezone.utc).isoformat(),
+                      'records':records
+                  },f)
+              print('Historiske DK1-priser gemt:',len(records))
+          else:
+              print('Historiske priser kunne ikke hentes. Fortsætter udgivelsen.')
           PYCODE
+
       - name: Kopier CMB Energy til Pages
         run: |
           test -s index.html
@@ -100,12 +203,15 @@ jobs:
             cp cmb-enyaq-7-1.js site/
           fi
           touch site/.nojekyll
+
       - name: Konfigurer Pages
         uses: actions/configure-pages@v5
+
       - name: Klargor Pages-udgivelse
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
       - name: Udgiv CMB Energy
         id: deployment
         uses: actions/deploy-pages@v4
