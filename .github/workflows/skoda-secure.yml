@@ -121,7 +121,7 @@ jobs:
 
           url='https://api.energidataservice.dk/dataset/DayAheadPrices?'+params
           req=urllib.request.Request(
-              url,headers={'User-Agent':'CMB-Energy/7.9.4'}
+              url,headers={'User-Agent':'CMB-Energy/7.9.5'}
           )
 
           with urllib.request.urlopen(req,timeout=45) as r:
@@ -143,57 +143,175 @@ jobs:
           print('Aktuelle DK1-kvarterspriser:',len(records))
           PYCODE
 
-      - name: Hent historiske DK1-priser til Pages
+      - name: Gendan gemte historiske priser
+        uses: actions/cache/restore@v4
+        with:
+          path: historical-cache
+          key: cmb-history-v2-${{ github.run_id }}
+          restore-keys: |
+            cmb-history-v2-
+
+      - name: Hent historiske DK1-priser
         run: |
           python3 - <<'PYCODE'
-          import json,urllib.request,urllib.error,time
-          from datetime import datetime,timezone
+          import json
+          import os
+          import time
+          import random
+          import shutil
+          import urllib.request
+          import urllib.error
+          from datetime import datetime, timezone, timedelta
           from urllib.parse import urlencode
 
-          params=urlencode({
-              'start':'2026-10-23',
-              'end':'2026-10-27',
-              'filter':json.dumps({'PriceArea':'DK1'}),
-              'limit':'0'
-          })
+          os.makedirs('historical-cache',exist_ok=True)
+          os.makedirs('site',exist_ok=True)
 
-          url='https://api.energidataservice.dk/dataset/DayAheadPrices?'+params
-          req=urllib.request.Request(
-              url,headers={'User-Agent':'CMB-Energy/7.9.4'}
-          )
+          now=datetime.now(timezone.utc)
+          today=now.date()
 
-          records=[]
+          months=[
+              (2026,10,23),
+              (2026,11,1),
+              (2026,12,1)
+          ]
 
-          for attempt in range(4):
-              try:
-                  with urllib.request.urlopen(req,timeout=45) as r:
-                      data=json.load(r)
+          def next_month(y,m):
+              if m==12:
+                  return y+1,1
+              return y,m+1
 
-                  records=[
-                      r for r in data.get('records',[])
-                      if r.get('PriceArea')=='DK1'
-                      and isinstance(r.get('DayAheadPriceDKK'),(int,float))
-                      and r.get('TimeUTC')
-                  ]
-                  break
+          def fetch_month(year,month,start_day):
+              month_name=f'{year}-{month:02d}'
+              filename=f'historical-dk1-{month_name}.json'
+              cache_path=os.path.join('historical-cache',filename)
+              site_path=os.path.join('site',filename)
 
-              except urllib.error.HTTPError as e:
-                  if e.code!=429:
-                      raise
-                  print('HTTP 429: Venter før nyt forsøg.',flush=True)
-                  if attempt<3:
-                      time.sleep(30*(attempt+1))
+              first=datetime(year,month,start_day).date()
+              ny,nm=next_month(year,month)
+              month_end=datetime(ny,nm,1).date()
 
-          if len(records)>=180:
-              with open('site/historical-dk1-2026-10.json','w',encoding='utf-8') as f:
-                  json.dump({
-                      'updated':datetime.now(timezone.utc).isoformat(),
+              if first>today:
+                  return
+
+              is_finished=month_end<=today
+
+              if os.path.isfile(cache_path):
+                  try:
+                      with open(cache_path,encoding='utf-8') as f:
+                          cached=json.load(f)
+
+                      records=cached.get('records',[])
+                      updated=datetime.fromisoformat(cached['updated'])
+
+                      if updated.tzinfo is None:
+                          updated=updated.replace(tzinfo=timezone.utc)
+
+                      age=(now-updated).total_seconds()
+
+                      if records and (is_finished or age<12*3600):
+                          shutil.copy2(cache_path,site_path)
+                          print(month_name,'bruger gemte priser:',len(records))
+                          return
+                  except Exception as e:
+                      print('Cache kunne ikke læses:',str(e))
+
+              end=min(month_end,today+timedelta(days=1))
+
+              params=urlencode({
+                  'start':first.isoformat(),
+                  'end':end.isoformat(),
+                  'filter':json.dumps({'PriceArea':'DK1'}),
+                  'limit':'0'
+              })
+
+              url='https://api.energidataservice.dk/dataset/DayAheadPrices?'+params
+
+              records=None
+
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(
+                          url,
+                          headers={
+                              'User-Agent':'CMB-Energy/7.9.5',
+                              'Accept':'application/json'
+                          }
+                      )
+
+                      with urllib.request.urlopen(req,timeout=60) as response:
+                          data=json.load(response)
+
+                      found=[
+                          r for r in data.get('records',[])
+                          if r.get('PriceArea')=='DK1'
+                          and isinstance(r.get('DayAheadPriceDKK'),(int,float))
+                          and r.get('TimeUTC')
+                      ]
+
+                      if not found:
+                          raise ValueError('Ingen historiske priser modtaget')
+
+                      records=found
+                      break
+
+                  except urllib.error.HTTPError as e:
+                      print(month_name,'HTTP-fejl:',e.code)
+
+                      if e.code!=429:
+                          break
+
+                      if attempt<3:
+                          retry=e.headers.get('Retry-After')
+                          try:
+                              wait=int(retry)
+                          except (TypeError,ValueError):
+                              wait=30*(attempt+1)
+
+                          wait=min(max(wait,30),180)
+                          wait+=random.uniform(0,5)
+
+                          print('Venter',round(wait),'sekunder')
+                          time.sleep(wait)
+
+                  except Exception as e:
+                      print(month_name,'fejl:',str(e))
+                      if attempt<3:
+                          time.sleep(10*(attempt+1))
+
+              if records:
+                  output={
+                      'updated':now.isoformat(),
                       'records':records
-                  },f)
-              print('Historiske DK1-priser gemt:',len(records))
-          else:
-              print('Historiske priser kunne ikke hentes. Fortsætter udgivelsen.')
+                  }
+
+                  with open(cache_path,'w',encoding='utf-8') as f:
+                      json.dump(output,f)
+
+                  shutil.copy2(cache_path,site_path)
+
+                  print(month_name,'hentet:',len(records))
+
+              elif os.path.isfile(cache_path):
+                  shutil.copy2(cache_path,site_path)
+                  print(month_name,'bruger tidligere priser')
+
+              else:
+                  print(month_name,'mangler stadig historiske priser')
+
+          for year,month,start_day in months:
+              fetch_month(year,month,start_day)
+
+              time.sleep(3)
+
+          print('Historisk prishentning afsluttet.')
           PYCODE
+
+      - name: Gem historiske priser til næste kørsel
+        uses: actions/cache/save@v4
+        with:
+          path: historical-cache
+          key: cmb-history-v2-${{ github.run_id }}
 
       - name: Kopier CMB Energy til Pages
         run: |
