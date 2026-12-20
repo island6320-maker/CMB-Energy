@@ -56,10 +56,46 @@ jobs:
           if not isinstance(vehicle,dict) or not isinstance(vehicle.get('charging'),dict):
               raise SystemExit('Ingen Enyaq-ladeoplysninger modtaget.')
 
+          # 'updated' is the GitHub fetch time, not necessarily the car's measurement time.
+          # Keep the existing payload structure so CMB Energy 10.0.6 can still decrypt it.
+          charging=vehicle['charging']
+          fetched_at=datetime.now(timezone.utc).isoformat()
+          def nested(obj,path):
+              for part in path.split('.'):
+                  if not isinstance(obj,dict): return None
+                  obj=obj.get(part)
+              return obj
+          # These keys are candidates only: do not invent a vehicle timestamp.
+          candidates=(
+              'status.carCapturedTimestamp',
+              'status.battery.carCapturedTimestamp',
+              'status.battery.updatedAt',
+              'status.updatedAt',
+              'carCapturedTimestamp',
+              'updatedAt',
+              'timestamp'
+          )
+          vehicle_time=None
+          for path in candidates:
+              value=nested(charging,path)
+              if isinstance(value,str) and value.strip():
+                  try:
+                      parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
+                      if parsed.tzinfo and parsed<=datetime.now(timezone.utc):
+                          vehicle_time=value
+                          break
+                  except ValueError:
+                      pass
+          battery=nested(charging,'status.battery.stateOfChargeInPercent')
+          print('Enyaq: API-svar modtaget; batteriprocent:',battery if isinstance(battery,(int,float)) else 'ikke oplyst')
+          print('Enyaq: GitHub hentede data:',fetched_at)
+          print('Enyaq: bilens måletidspunkt:',vehicle_time or 'ikke oplyst fra API')
+          print('Enyaq: måletidspunkt kan ikke udledes af GitHub-tidspunktet.')
           payload={
               'version':1,
-              'updated':datetime.now(timezone.utc).isoformat(),
-              'charging':vehicle['charging']
+              'updated':fetched_at,
+              'charging':charging,
+              'vehicleCapturedAt':vehicle_time
           }
 
           plaintext=json.dumps(payload,separators=(',',':')).encode('utf-8')
