@@ -3,8 +3,8 @@ name: Opdater Enyaq, Zaptec og CMB Energy
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 * * * *'
-
+    - cron: '*/5 * * * *'
+    
 permissions:
   contents: read
   pages: write
