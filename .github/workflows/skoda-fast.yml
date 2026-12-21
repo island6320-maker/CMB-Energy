@@ -1,4 +1,4 @@
-name: Enyaq hurtig datahentning
+name: Enyaq hurtig opdatering
 
 on:
   workflow_dispatch:
@@ -7,19 +7,80 @@ on:
 
 permissions:
   contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: cmb-pages
+  cancel-in-progress: false
 
 jobs:
-  fetch-enyaq:
+  publish:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Hent kode
+      - name: Hent appens filer
         uses: actions/checkout@v4
 
       - name: Installer kryptering
         run: python3 -m pip install cryptography
 
-      - name: Hent og krypter Enyaq
+      - name: Bevar eksisterende app og data
+        run: |
+          python3 - <<'PYCODE'
+          import json, urllib.request
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          base = 'https://island6320-maker.github.io/CMB-Energy/'
+          names = [
+              'index.html', 'zaptec-encrypted.json',
+              'current-dk1-prices.json',
+              'historical-dk1-2026-10.json',
+              'historical-dk1-2026-11.json',
+              'historical-dk1-2026-12.json'
+          ]
+          site = Path('site')
+          site.mkdir(exist_ok=True)
+          for name in names:
+              request = urllib.request.Request(
+                  base + name + '?cmb_fast=' + str(int(datetime.now(timezone.utc).timestamp())),
+                  headers={'User-Agent': 'CMB-Energy-Fast/1.1', 'Cache-Control': 'no-cache'}
+              )
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  content = response.read()
+              if not content:
+                  raise SystemExit('Udgivelse afbrudt: tom fil ' + name)
+              if name.endswith('.json'):
+                  parsed = json.loads(content)
+                  if not isinstance(parsed, dict):
+                      raise SystemExit('Udgivelse afbrudt: ugyldig JSON ' + name)
+              (site / name).write_bytes(content)
+              print('Bevaret:', name)
+
+          # Stop hvis spotpriserne allerede er for gamle.
+          prices = json.loads((site / 'current-dk1-prices.json').read_text())
+          stamp = prices.get('updated')
+          if not isinstance(stamp, str):
+              raise SystemExit('Udgivelse afbrudt: spotprisernes tidspunkt mangler')
+          updated = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+          if updated.tzinfo is None:
+              raise SystemExit('Udgivelse afbrudt: ugyldigt pristidspunkt')
+          age = (datetime.now(timezone.utc) - updated).total_seconds()
+          if age < -300 or age > 7200:
+              raise SystemExit('Udgivelse afbrudt: spotpriser er over 2 timer gamle')
+
+          # Bevar den eksisterende Enyaq-udvidelse, hvis den findes i repoet.
+          extra = Path('cmb-enyaq-7-1.js')
+          if extra.exists():
+              (site / extra.name).write_bytes(extra.read_bytes())
+          (site / '.nojekyll').touch()
+          PYCODE
+
+      - name: Hent og krypter friske Enyaq-data
         env:
           SKODA_API_KEY: ${{ secrets.SKODA_API_KEY }}
           SKODA_VIN: ${{ secrets.SKODA_VIN }}
@@ -30,75 +91,88 @@ jobs:
           from datetime import datetime, timezone
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-          api_key = os.environ['SKODA_API_KEY']
-          vin = os.environ['SKODA_VIN']
-          password = os.environ['CMB_DATA_PASSPHRASE']
+          api_key = os.environ.get('SKODA_API_KEY', '')
+          vin = os.environ.get('SKODA_VIN', '')
+          password = os.environ.get('CMB_DATA_PASSPHRASE', '')
+          if not api_key or len(vin) != 17 or len(password) < 20:
+              raise SystemExit('Kontroller GitHub Secrets')
 
-          if len(vin) != 17 or len(password) < 20:
-              raise SystemExit('Ugyldig opsætning')
-
-          url = (
-              'https://public.api.connect.skoda-auto.cz/api/v1/vehicles/'
-              + vin + '?include=charging'
-          )
-
-          req = urllib.request.Request(
-              url, headers={'X-API-Key': api_key}
-          )
-
+          url = 'https://public.api.connect.skoda-auto.cz/api/v1/vehicles/' + vin + '?include=charging'
+          req = urllib.request.Request(url, headers={'X-API-Key': api_key})
           with urllib.request.urlopen(req, timeout=30) as response:
               data = json.load(response)
+          vehicle = data.get('vehicle')
+          if not isinstance(vehicle, dict) or not isinstance(vehicle.get('charging'), dict):
+              raise SystemExit('Ingen Enyaq-ladeoplysninger modtaget')
+          charging = vehicle['charging']
 
-          vehicle = data.get('vehicle', {})
-          charging = vehicle.get('charging')
+          def nested(obj, path):
+              for part in path.split('.'):
+                  if not isinstance(obj, dict):
+                      return None
+                  obj = obj.get(part)
+              return obj
 
-          if not isinstance(charging, dict):
-              raise SystemExit('Ingen Enyaq-data')
-
-          captured = (
-              charging.get('status', {}).get('carCapturedTimestamp')
-              or charging.get('carCapturedTimestamp')
+          candidates = (
+              'status.carCapturedTimestamp',
+              'status.battery.carCapturedTimestamp',
+              'status.battery.updatedAt',
+              'status.updatedAt',
+              'carCapturedTimestamp', 'updatedAt', 'timestamp'
           )
+          vehicle_time = None
+          for path in candidates:
+              value = nested(charging, path)
+              if isinstance(value, str) and value.strip():
+                  try:
+                      parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+                      if parsed.tzinfo and parsed <= datetime.now(timezone.utc):
+                          vehicle_time = value
+                          break
+                  except ValueError:
+                      pass
 
           payload = {
               'version': 1,
               'updated': datetime.now(timezone.utc).isoformat(),
               'charging': charging,
-              'vehicleCapturedAt': captured
+              'vehicleCapturedAt': vehicle_time
           }
-
+          plaintext = json.dumps(payload, separators=(',', ':')).encode('utf-8')
           salt = secrets.token_bytes(16)
           nonce = secrets.token_bytes(12)
-
-          key = hashlib.pbkdf2_hmac(
-              'sha256', password.encode(), salt, 600000, dklen=32
-          )
-
-          ciphertext = AESGCM(key).encrypt(
-              nonce, json.dumps(payload).encode(), None
-          )
-
-          encode = lambda b: base64.b64encode(b).decode()
-
+          key = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, 600000, dklen=32)
+          ciphertext = AESGCM(key).encrypt(nonce, plaintext, None)
+          encode = lambda b: base64.b64encode(b).decode('ascii')
           output = {
-              'version': 1,
-              'algorithm': 'AES-256-GCM',
-              'kdf': 'PBKDF2-SHA256',
-              'iterations': 600000,
-              'salt': encode(salt),
-              'nonce': encode(nonce),
+              'version': 1, 'algorithm': 'AES-256-GCM',
+              'kdf': 'PBKDF2-SHA256', 'iterations': 600000,
+              'salt': encode(salt), 'nonce': encode(nonce),
               'ciphertext': encode(ciphertext)
           }
-
-          with open('enyaq-encrypted.json', 'w') as f:
+          with open('site/enyaq-encrypted.json', 'w', encoding='utf-8') as f:
               json.dump(output, f)
-
-          print('Enyaq-data hentet og krypteret')
+          print('Enyaq hentet og krypteret; bilens måletidspunkt:', vehicle_time or 'ukendt')
           PYCODE
 
-      - name: Gem krypterede data som artifact
-        uses: actions/upload-artifact@v4
+      - name: Kontroller udgivelse
+        run: |
+          test -s site/index.html
+          test -s site/enyaq-encrypted.json
+          test -s site/zaptec-encrypted.json
+          test -s site/current-dk1-prices.json
+          test -s site/historical-dk1-2026-10.json
+          test -s site/historical-dk1-2026-11.json
+          test -s site/historical-dk1-2026-12.json
+
+      - name: Konfigurer Pages
+        uses: actions/configure-pages@v5
+
+      - name: Klargoer Pages-udgivelse
+        uses: actions/upload-pages-artifact@v3
         with:
-          name: enyaq-fast-data
-          path: enyaq-encrypted.json
-          retention-days: 1
+          path: site
+
+      - name: Udgiv CMB Energy
+        id: deployment
+        uses: actions/deploy-pages@v4
