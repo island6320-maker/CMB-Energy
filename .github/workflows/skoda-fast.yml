@@ -37,7 +37,7 @@ jobs:
 
           base = 'https://island6320-maker.github.io/CMB-Energy/'
           names = [
-              'index.html', 'zaptec-encrypted.json',
+              'zaptec-encrypted.json',
               'current-dk1-prices.json',
               'historical-dk1-2026-10.json',
               'historical-dk1-2026-11.json',
@@ -61,6 +61,11 @@ jobs:
               (site / name).write_bytes(content)
               print('Bevaret:', name)
 
+          # Publish repository index.html, not the previously published copy.
+          app = Path('index.html')
+          if not app.is_file() or not app.read_bytes().lstrip().lower().startswith(b'<!doctype html>'):
+              raise SystemExit('Udgivelse afbrudt: index.html mangler eller er ugyldig')
+          (site / 'index.html').write_bytes(app.read_bytes())
           # Stop hvis spotpriserne allerede er for gamle.
           prices = json.loads((site / 'current-dk1-prices.json').read_text())
           stamp = prices.get('updated')
