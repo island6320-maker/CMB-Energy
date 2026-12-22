@@ -11,6 +11,7 @@ permissions:
 jobs:
   update-prices:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Hent projektet
@@ -40,34 +41,8 @@ jobs:
               (now - timedelta(days=35)).strftime("%Y-%m")
           }
 
-          for month in sorted(months):
-              year, number = map(int, month.split("-"))
-              start = datetime(year, number, 1, tzinfo=timezone.utc)
-
-              if number == 12:
-                  end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
-              else:
-                  end = datetime(year, number + 1, 1, tzinfo=timezone.utc)
-
-              records = []
-              current = start - timedelta(days=1)
-              final = min(end + timedelta(days=1), now + timedelta(days=2))
-
-              while current < final:
-                  next_day = min(current + timedelta(days=1), final)
-
-                  params = urllib.parse.urlencode({
-                      "start": current.strftime("%Y-%m-%dT%H:%M"),
-                      "end": next_day.strftime("%Y-%m-%dT%H:%M"),
-                      "filter": json.dumps({"PriceArea": "DK1"}),
-                      "limit": 500
-                  })
-
-                  url = (
-                      "https://api.energidataservice.dk/"
-                      "dataset/DayAheadPrices?" + params
-                  )
-
+          def fetch_json(url):
+              for attempt in range(5):
                   request = urllib.request.Request(
                       url,
                       headers={
@@ -78,26 +53,73 @@ jobs:
 
                   try:
                       with urllib.request.urlopen(
-                          request, timeout=45
+                          request, timeout=60
                       ) as response:
-                          data = json.load(response)
+                          return json.load(response)
 
                   except urllib.error.HTTPError as error:
+                      if error.code == 429:
+                          wait = min(60 * (attempt + 1), 180)
+                          print(
+                              f"Rate limit. Venter {wait} sekunder.",
+                              flush=True
+                          )
+                          time.sleep(wait)
+                          continue
+
                       details = error.read().decode(
                           "utf-8", errors="replace"
                       )[:1000]
+
                       raise RuntimeError(
                           f"Energinet HTTP {error.code}: {details}"
                       )
 
-                  records.extend(data.get("records", []))
+              raise RuntimeError(
+                  "Energinet afviser stadig forespørgsler"
+              )
 
-                  current = next_day
-                  time.sleep(0.5)
+          for month in sorted(months):
+              year, number = map(int, month.split("-"))
+
+              start = datetime(
+                  year, number, 1, tzinfo=timezone.utc
+              )
+
+              if number == 12:
+                  end = datetime(
+                      year + 1, 1, 1, tzinfo=timezone.utc
+                  )
+              else:
+                  end = datetime(
+                      year, number + 1, 1,
+                      tzinfo=timezone.utc
+                  )
+
+              params = urllib.parse.urlencode({
+                  "start": (
+                      start - timedelta(days=1)
+                  ).strftime("%Y-%m-%dT%H:%M"),
+                  "end": (
+                      end + timedelta(days=1)
+                  ).strftime("%Y-%m-%dT%H:%M"),
+                  "filter": json.dumps({
+                      "PriceArea": "DK1"
+                  }),
+                  "limit": 10000
+              })
+
+              url = (
+                  "https://api.energidataservice.dk/"
+                  "dataset/DayAheadPrices?" + params
+              )
+
+              data = fetch_json(url)
+              records = data.get("records", [])
 
               if not records:
                   raise RuntimeError(
-                      f"Ingen historiske priser for {month}"
+                      f"Ingen priser modtaget for {month}"
                   )
 
               output = Path(
@@ -114,8 +136,11 @@ jobs:
               )
 
               print(
-                  f"{month}: {len(records)} prisposter gemt"
+                  f"{month}: {len(records)} prisposter gemt",
+                  flush=True
               )
+
+              time.sleep(5)
           PY
 
       - name: Gem priser i GitHub
