@@ -39,9 +39,7 @@ jobs:
           names = [
               'zaptec-encrypted.json',
               'current-dk1-prices.json',
-              'historical-dk1-2026-10.json',
-              'historical-dk1-2026-11.json',
-              'historical-dk1-2026-12.json'
+              'historical-dk1-2026-10.json'
           ]
           site = Path('site')
           site.mkdir(exist_ok=True)
@@ -60,6 +58,19 @@ jobs:
                       raise SystemExit('Udgivelse afbrudt: ugyldig JSON ' + name)
               (site / name).write_bytes(content)
               print('Bevaret:', name)
+
+          # Historical archives must come from repository, never the old live site.
+          for month in ('2026-11', '2026-12'):
+              name = f'historical-dk1-{month}.json'
+              source = Path(name)
+              if not source.is_file():
+                  raise SystemExit('Udgivelse afbrudt: manglende historisk prisfil i GitHub: ' + name)
+              data = json.loads(source.read_text(encoding='utf-8'))
+              records = data.get('records')
+              if not isinstance(records, list) or not records:
+                  raise SystemExit('Udgivelse afbrudt: ugyldig historisk prisfil: ' + name)
+              (site / name).write_bytes(source.read_bytes())
+              print('Fra GitHub:', name, len(records), 'poster')
 
           # Publish repository index.html, not the previously published copy.
           app = Path('index.html')
