@@ -26,12 +26,15 @@ jobs:
         run: |
           python - <<'PY'
           import json
+          import time
+          import urllib.error
           import urllib.parse
           import urllib.request
           from datetime import datetime, timedelta, timezone
           from pathlib import Path
 
           now = datetime.now(timezone.utc)
+
           months = {
               now.strftime("%Y-%m"),
               (now - timedelta(days=35)).strftime("%Y-%m")
@@ -46,32 +49,61 @@ jobs:
               else:
                   end = datetime(year, number + 1, 1, tzinfo=timezone.utc)
 
-              params = urllib.parse.urlencode({
-                  "start": (start - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"),
-                  "end": (end + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"),
-                  "filter": json.dumps({"PriceArea": "DK1"}),
-                  "limit": 10000
-              })
+              records = []
+              current = start - timedelta(days=1)
+              final = min(end + timedelta(days=1), now + timedelta(days=2))
 
-              url = (
-                  "https://api.energidataservice.dk/"
-                  "dataset/DayAheadPrices?" + params
-              )
+              while current < final:
+                  next_day = min(current + timedelta(days=1), final)
 
-              request = urllib.request.Request(
-                  url,
-                  headers={"User-Agent": "CMB-Energy-Historical-Prices/1.0"}
-              )
+                  params = urllib.parse.urlencode({
+                      "start": current.strftime("%Y-%m-%dT%H:%M"),
+                      "end": next_day.strftime("%Y-%m-%dT%H:%M"),
+                      "filter": json.dumps({"PriceArea": "DK1"}),
+                      "limit": 500
+                  })
 
-              with urllib.request.urlopen(request, timeout=60) as response:
-                  data = json.load(response)
+                  url = (
+                      "https://api.energidataservice.dk/"
+                      "dataset/DayAheadPrices?" + params
+                  )
 
-              records = data.get("records", [])
+                  request = urllib.request.Request(
+                      url,
+                      headers={
+                          "User-Agent": "CMB-Energy/1.0",
+                          "Accept": "application/json"
+                      }
+                  )
+
+                  try:
+                      with urllib.request.urlopen(
+                          request, timeout=45
+                      ) as response:
+                          data = json.load(response)
+
+                  except urllib.error.HTTPError as error:
+                      details = error.read().decode(
+                          "utf-8", errors="replace"
+                      )[:1000]
+                      raise RuntimeError(
+                          f"Energinet HTTP {error.code}: {details}"
+                      )
+
+                  records.extend(data.get("records", []))
+
+                  current = next_day
+                  time.sleep(0.5)
 
               if not records:
-                  raise RuntimeError(f"Ingen priser modtaget for {month}")
+                  raise RuntimeError(
+                      f"Ingen historiske priser for {month}"
+                  )
 
-              output = Path(f"historical-dk1-{month}.json")
+              output = Path(
+                  f"historical-dk1-{month}.json"
+              )
+
               output.write_text(
                   json.dumps(
                       {"records": records},
@@ -81,7 +113,9 @@ jobs:
                   encoding="utf-8"
               )
 
-              print(f"{month}: {len(records)} prisposter gemt")
+              print(
+                  f"{month}: {len(records)} prisposter gemt"
+              )
           PY
 
       - name: Gem priser i GitHub
